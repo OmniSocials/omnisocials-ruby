@@ -29,6 +29,9 @@
 # - accounts.update sends only the x_statistics keys given (nil is sent as
 #   null), analytics.refresh_post is sent once after a 502 or a lost
 #   connection and retried after a 429, and credits.get GETs /credits
+# - automations.results, automations.event_story and the automations.list_events
+#   filter and outcome send the right path and query, and actions.dm.button
+#   (and button: nil) reach the body
 # - every id goes into the request path as one percent-encoded segment, so an
 #   id with "/", "?", "#" or ".." cannot reach another endpoint, and an id of
 #   "", "." or ".." raises ArgumentError before anything is sent
@@ -90,7 +93,9 @@ EXPECTED_SURFACE = {
             kw(CREATE_KEYS + %i[approval_workflow_id draft media_fit comment_dm_automation tags]),
     create_and_publish: [[:keyreq, :content]] +
                         kw(CREATE_AND_PUBLISH_KEYS + %i[media_fit comment_dm_automation tags]),
-    update: [[:req, :post_id]] + kw(UPDATE_KEYS + %i[draft media_fit comment_dm_automation tags]),
+    update: [[:req, :post_id]] +
+            kw(UPDATE_KEYS + %i[draft media_fit comment_dm_automation tags
+                                link_url link_title link_description link_thumbnail_url]),
     delete: [[:req, :post_id]],
     publish: [[:req, :post_id]],
     approve: [[:req, :post_id]] + kw(%i[step_order]),
@@ -162,7 +167,9 @@ EXPECTED_SURFACE = {
     update: [[:req, :automation_id]] +
             kw(%i[name post_id instagram_media_id trigger actions limits status platform facebook_post_id]),
     delete: [[:req, :automation_id]],
-    list_events: [[:req, :automation_id]] + kw(%i[outcome limit offset])
+    list_events: [[:req, :automation_id]] + kw(%i[outcome limit offset filter]),
+    results: [[:req, :automation_id]] + kw(%i[period time_zone]),
+    event_story: [[:req, :automation_id], [:req, :event_id]]
   },
   ads: {
     list_accounts: [],
@@ -727,6 +734,7 @@ def check_body_building
   check_tags_bodies(fake)
   check_feature_requests_bodies(fake)
   check_ads_bodies(fake)
+  check_automation_results_bodies(fake)
 
   # Query serialization
   serialized = OmniSocials::Internal.serialize_query(
@@ -760,6 +768,68 @@ def check_body_building
   )
   inbox.reply("fb_comment_1_2", text: "Thanks!")
   ok(fake.last.json == { "text" => "Thanks!" }, "inbox.reply leaves mention_author out when not given")
+end
+
+def check_automation_results_bodies(fake)
+  puts "Automation results, events filter and outcome, story and the DM link button:"
+  automations = OmniSocials::Resources::Automations.new(fake)
+  automations.results("a/b", period: "7d", time_zone: "Europe/Amsterdam")
+  ok(
+    fake.last.method == "GET" && fake.last.path == "/automations/a%2Fb/results" &&
+      OmniSocials::Internal.serialize_query(fake.last.query) ==
+        { "period" => "7d", "time_zone" => "Europe/Amsterdam" },
+    "automations.results GETs /automations/{encoded id}/results with period and time_zone"
+  )
+  automations.results("318")
+  ok(
+    fake.last.path == "/automations/318/results" &&
+      OmniSocials::Internal.serialize_query(fake.last.query).nil?,
+    "automations.results sends no query when period and time_zone are unset"
+  )
+  automations.list_events("318", filter: "clicked", outcome: "sent", limit: 10)
+  ok(
+    fake.last.method == "GET" && fake.last.path == "/automations/318/events" &&
+      OmniSocials::Internal.serialize_query(fake.last.query) ==
+        { "outcome" => "sent", "filter" => "clicked", "limit" => "10" },
+    "automations.list_events sends filter next to outcome and limit"
+  )
+  automations.list_events("318", filter: "answered")
+  ok(
+    OmniSocials::Internal.serialize_query(fake.last.query) == { "filter" => "answered" },
+    "automations.list_events sends filter alone"
+  )
+  automations.list_events("318", outcome: "not_sent")
+  ok(
+    OmniSocials::Internal.serialize_query(fake.last.query) == { "outcome" => "not_sent" },
+    "automations.list_events sends outcome not_sent"
+  )
+  automations.event_story("318", "5521")
+  ok(
+    fake.last.method == "GET" && fake.last.path == "/automations/318/events/5521/story" &&
+      OmniSocials::Internal.serialize_query(fake.last.query).nil?,
+    "automations.event_story GETs /automations/{id}/events/{event_id}/story"
+  )
+  automations.event_story("a/b", "c/d")
+  ok(
+    fake.last.path == "/automations/a%2Fb/events/c%2Fd/story",
+    "automations.event_story encodes both ids"
+  )
+  button = { "title" => "Get the guide", "url" => "https://example.com/guide" }
+  automations.create(
+    actions: { "dm" => { "text" => "Here you go", "button" => button } },
+    trigger: { "keywords" => ["guide"] }, post_id: "1024"
+  )
+  ok(
+    fake.last.method == "POST" && fake.last.path == "/automations" &&
+      fake.last.json["actions"]["dm"]["button"] == button,
+    "automations.create sends actions.dm.button"
+  )
+  automations.update("318", actions: { "dm" => { "button" => nil } })
+  ok(
+    fake.last.method == "PATCH" && fake.last.path == "/automations/318" &&
+      JSON.generate(fake.last.json) == '{"actions":{"dm":{"button":null}}}',
+    "automations.update keeps button: nil as JSON null (removes the button)"
+  )
 end
 
 def check_tags_bodies(fake)
@@ -824,6 +894,14 @@ def check_tags_bodies(fake)
   )
   posts.update("55", content: "New text")
   ok(!fake.last.json.key?("tags"), "posts.update leaves tags out when not given")
+  ok(!fake.last.json.key?("link_url"), "posts.update leaves the link card out when not given")
+  posts.update("55", link_url: "https://example.com/blog/new-feature", link_title: "New feature")
+  ok(
+    fake.last.json == { "link_url" => "https://example.com/blog/new-feature", "link_title" => "New feature" },
+    "posts.update sends link_url and link_title"
+  )
+  posts.update("55", link_url: nil)
+  ok(fake.last.json == { "link_url" => nil }, "posts.update(link_url: nil) sends an explicit null (removes the card)")
 end
 
 def check_feature_requests_bodies(fake)
@@ -1511,6 +1589,7 @@ ID_PATHS = [
   [OmniSocials::Resources::Automations, :update, "PATCH", "/automations/", ""],
   [OmniSocials::Resources::Automations, :delete, "DELETE", "/automations/", ""],
   [OmniSocials::Resources::Automations, :list_events, "GET", "/automations/", "/events"],
+  [OmniSocials::Resources::Automations, :results, "GET", "/automations/", "/results"],
   [OmniSocials::Resources::Inbox, :mark_read, "POST", "/inbox/conversations/", "/read"]
 ].freeze
 
@@ -1562,6 +1641,12 @@ def check_path_segments
     end
     assert_raises(ArgumentError, "ads.get(#{bad.inspect}) raises ArgumentError") do
       client.ads.get(bad)
+    end
+    assert_raises(ArgumentError, "automations.event_story(#{bad.inspect}, ...) raises ArgumentError") do
+      client.automations.event_story(bad, "5521")
+    end
+    assert_raises(ArgumentError, "automations.event_story(..., #{bad.inspect}) raises ArgumentError") do
+      client.automations.event_story("318", bad)
     end
   end
 end
@@ -1633,12 +1718,55 @@ def check_x_statistics_transport
   end
 end
 
+def check_automation_results_transport
+  puts "Automation results (scripted loopback server):"
+  answer = '{"data":{"period":"7d","unit":"day","time_zone":"Europe/Amsterdam","steps":{"commented":3},' \
+           '"comments":5,"not_sent":[],"series":[{"day":"2026-11-23","sent":2,"clicked":1,"commented":3,' \
+           '"answered":0,"not_sent":1,"tapped":0,"got_link":0,"follow_ups":0}],' \
+           '"posts":[{"post_id":"88123","day":"2026-11-23","platform":"instagram","kind":"reel",' \
+           '"title":"Comment GUIDE","thumbnail":null}]}}'
+  with_scripted_server([http_response(200, answer)]) do |port, requests|
+    result = ads_client(port).automations.results("a/b", period: "7d", time_zone: "Europe/Amsterdam")
+    ok(
+      requests[0].start_with?("GET /automations/a%2Fb/results?period=7d&time_zone=Europe%2FAmsterdam HTTP/1.1"),
+      "automations.results sends GET /automations/a%2Fb/results?period=7d&time_zone=Europe%2FAmsterdam"
+    )
+    ok(result["data"]["steps"]["commented"] == 3, "automations.results returns the parsed body")
+    ok(
+      result["data"]["series"][0]["not_sent"] == 1 && result["data"]["posts"][0]["post_id"] == "88123",
+      "automations.results returns the series counts and the posts"
+    )
+  end
+  with_scripted_server([http_response(200, '{"data":[],"counts":{"clicked":2},"pagination":{}}')]) do |port, requests|
+    ads_client(port).automations.list_events("318", filter: "clicked")
+    ok(
+      requests[0].start_with?("GET /automations/318/events?filter=clicked HTTP/1.1"),
+      "automations.list_events sends GET /automations/318/events?filter=clicked"
+    )
+  end
+  story = '{"data":{"event_id":"5521","event":{"id":"5521","outcome":"sent"},"kind":"comment",' \
+          '"said":"GUIDE please","post":{"caption":"Comment GUIDE","thumbnail":null},' \
+          '"dm":{"text":"Here is the guide","button":"Get the guide"},"messages":null}}'
+  with_scripted_server([http_response(200, story)]) do |port, requests|
+    result = ads_client(port).automations.event_story("a/b", "5521")
+    ok(
+      requests[0].start_with?("GET /automations/a%2Fb/events/5521/story HTTP/1.1"),
+      "automations.event_story sends GET /automations/a%2Fb/events/5521/story"
+    )
+    ok(
+      result["data"]["event"]["outcome"] == "sent" && result["data"]["messages"].nil?,
+      "automations.event_story returns the parsed story (messages null without inbox:read)"
+    )
+  end
+end
+
 check_client_surface
 check_construction_guards
 check_body_building
 check_webhook_verification
 check_live_transport
 check_x_statistics_transport
+check_automation_results_transport
 check_path_segments
 
 puts "\nAll #{$checks} checks passed."
