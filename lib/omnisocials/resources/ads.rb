@@ -23,6 +23,11 @@ module OmniSocials
     # connected and picked in the OmniSocials dashboard. The scopes ads:read
     # and ads:write are opt-in on the API key (the Ads switch).
     #
+    # creatives is Ads > Creatives: the ad types with an example of each, and
+    # makes of 3 versions of one type in the workspace's brand.
+    # creatives.make spends credits (1 per version) and follows the same
+    # no-retry rule.
+    #
     # The Ads API parity sub-resources (objects, campaign_ads, comments,
     # targeting, audiences, lead_forms, leads, conversions, insights, reports,
     # rules, results, media, previews, partnership, accounts, reach_frequency,
@@ -39,6 +44,9 @@ module OmniSocials
     class Ads
       # "Create an ad" drafts (an OmniSocials::Resources::AdDrafts).
       attr_reader :drafts
+      # Ads > Creatives: the ad types with examples, and ads made in your
+      # brand for credits (an OmniSocials::Resources::AdCreatives).
+      attr_reader :creatives
       # The Ads API parity sub-resource for campaigns, ad sets and ads of an ad account, also the ones made outside OmniSocials, and their import (an
       # OmniSocials::Resources::AdObjects).
       attr_reader :objects
@@ -103,6 +111,7 @@ module OmniSocials
       def initialize(client)
         @client = client
         @drafts = AdDrafts.new(client)
+        @creatives = AdCreatives.new(client)
         @objects = AdObjects.new(client)
         @campaign_ads = AdCampaignAds.new(client)
         @comments = AdComments.new(client)
@@ -336,7 +345,12 @@ module OmniSocials
       # totals["spend"] is nil when the campaigns use more than one currency
       # (totals["currency"] names the one currency): read totals_by_currency
       # then, one row per currency with "currency", "spend", "impressions" and
-      # "clicks" (spend is never added across currencies). Requires ads:read.
+      # "clicks", as the networks report it. totals_converted ("currency",
+      # "spend", "unconverted") is the spend of every currency in
+      # display_currency: each day's spend at that day's ECB euro reference
+      # rate; spend in a currency without an ECB rate stays in "unconverted"
+      # (its own units) and is not in "spend". Both are nil when no currency
+      # is known. Requires ads:read.
       def overview
         @client.request("GET", "/ads/overview")
       end
@@ -404,10 +418,12 @@ module OmniSocials
       # through the API also "lead_generation", "conversions", "messages" or
       # "calls" (each network's goal in ads.capabilities says what it
       # "needs"). platforms lists network keys ("meta", "pinterest",
-      # "tiktok", "linkedin", "x", "google") or { "platform" => ...,
+      # "tiktok", "linkedin", "x", "google", "reddit", "openai", "microsoft") or { "platform" => ...,
       # "budget_amount" => ..., "ad_account_id" => ..., "settings" => {...} }
       # per network (settings: bidding, conversion goal, lead form,
-      # messaging). budget is the daily amount
+      # messaging, Google's "kind", and Microsoft's { "kind" => "search",
+      # "search" => { "keywords" => [...], "negative_keywords" => [...] } }
+      # for search ads on Bing). budget is the daily amount
       # per network, { "amount" => 10, "currency" => "EUR" }. schedule is
       # { "duration_days" => 7 } (nil runs until it is stopped). targeting
       # needs "countries"; "automatic_audience" => true lets the network find
@@ -416,8 +432,9 @@ module OmniSocials
       # targeting (ids from ads.targeting.search). Each of ads has "media",
       # "primary_text", "link" and optionally "headline", "description",
       # "cta", "primary_text_b" (an A/B test), "network" (per network extras
-      # such as "lead_form_id", "media_ref", "spark_auth_code" or Google's
-      # "responsive_search_ad") and, on Meta, "placement_media" => { "stories_reels" => {...} }
+      # such as "lead_form_id", "media_ref", "spark_auth_code", Google's or
+      # Microsoft's "responsive_search_ad", Microsoft's "business_name" and
+      # "logo", or ChatGPT's "context_hints") and, on Meta, "placement_media" => { "stories_reels" => {...} }
       # (an upright 9:16 file for Stories and Reels).
       #
       # Read ads.capabilities first for what each network accepts. The answer
@@ -511,6 +528,98 @@ module OmniSocials
             "ads" => ads.to_a
           }
         )
+      end
+    end
+
+    # Ads > Creatives: the ad types with an example of each, and ads made in
+    # the workspace's brand. A make writes 3 versions of one ad type and costs
+    # credits (1 per version); every made file is also in the media Library,
+    # so a post or an ad draft can use it (put media["url"] in an ad of
+    # ads.drafts.create).
+    class AdCreatives
+      def initialize(client)
+        @client = client
+      end
+
+      # GET /ads/creatives/types - the ad types you can make, each with one
+      # example made for a made-up brand.
+      #
+      # The answer is { "data" => { "items", "taxonomy", "makes", "briefs",
+      # "blocked", "brand", "pricing" } }. "items" holds one example per ad
+      # type (media urls are absolute). "makes" says per type what a make
+      # produces: "asset" ("image", "video" or "carousel"), "ratio",
+      # "needs_picture", "facts" (the brief must hold the real facts) and
+      # "cards". "briefs" holds a starting brief per type. "blocked" says why
+      # a type cannot be made on this server right now (nil = it can).
+      # "brand" is the name, website and colours a make uses. "pricing" is
+      # "versions_per_make", "credits_per_version" and "credits_per_make".
+      # Requires ads:read.
+      def types
+        @client.request("GET", "/ads/creatives/types")
+      end
+
+      # POST /ads/creatives - make 3 versions of one ad type in the
+      # workspace's brand. SPENDS CREDITS.
+      #
+      # ad_type is a key of "makes" from types. brief (at most 1,500
+      # characters) says what the ad should say: start from
+      # "briefs"[ad_type] and, for the types with "facts", fill in its
+      # lines. Facts are never made up: a missing name, quote, number, price
+      # or deadline shows as a [placeholder]. example_id is the example the
+      # make follows (an "items"[].id of the same type; default the type's
+      # own example).
+      #
+      # Answers at once (202) with { "data" => { "batch_id",
+      # "credits_used", "creatives" } }: the 3 versions in status "making".
+      # Read them with list(batch_id: ...) until each is "ready" (usually 10
+      # to 30 seconds) or "failed" (its credit is given back). Costs 1 credit
+      # per version (3 per make) from the organisation's balance: 402
+      # insufficient_credits when it is too low. 429 too_many_makes after 20
+      # makes in an hour per workspace. 503 copy_not_configured,
+      # pictures_not_configured or queue_failed: nothing is charged. Not
+      # retried after a 5xx, a timeout or a lost connection (only after a
+      # 429): read the batch with list to see whether it started. Requires
+      # ads:write and the manage_ads permission.
+      def make(ad_type:, brief: nil, example_id: nil)
+        body = Internal.drop_nil(
+          { "ad_type" => ad_type, "brief" => brief, "example_id" => example_id }
+        )
+        @client.request("POST", "/ads/creatives", json: body, retry_on: :rate_limit)
+      end
+
+      # GET /ads/creatives - the made versions of the workspace (by a person
+      # or through the API), newest first, 30 at a time (limit up to 60).
+      #
+      # batch_id gives the 3 versions of one make. before (a "created_at")
+      # gives the next page; the answer's "next_before" is that value, nil on
+      # the last page. The answer is { "data" => { "creatives" => [...],
+      # "next_before" => ... } }. A version has "id", "batch_id", "version",
+      # "ad_type", "type_name", "example_id", "status" ("making", "ready" or
+      # "failed"), "asset", "media" (nil until ready: "kind", "url",
+      # "width", "height", "duration_s", "poster_url", "cards" for a
+      # carousel and "library_ids"), "ad_text" ("primary_text" and
+      # "headline"), "brief", "error" ("code" and "message"), "credits",
+      # "source" ("dashboard" or "api") and "created_at". Requires ads:read.
+      def list(batch_id: nil, limit: nil, before: nil)
+        @client.request(
+          "GET", "/ads/creatives",
+          query: { "batch_id" => batch_id, "limit" => limit, "before" => before }
+        )
+      end
+
+      # GET /ads/creatives/{id} - one made version (the same shape as an item
+      # of list). Requires ads:read.
+      def get(creative_id)
+        @client.request("GET", "/ads/creatives/#{Internal.path_segment(creative_id)}")
+      end
+
+      # DELETE /ads/creatives/{id} - take a made version out of the list. Its
+      # files stay in the media Library, and an ad that uses it keeps it. A
+      # version that is still "making" cannot be removed. The answer is
+      # { "data" => { "removed" => true } }. Requires ads:write and the
+      # manage_ads permission.
+      def delete(creative_id)
+        @client.request("DELETE", "/ads/creatives/#{Internal.path_segment(creative_id)}")
       end
     end
 
@@ -1761,7 +1870,8 @@ module OmniSocials
       end
 
       # GET /ads/google/keywords - search keywords and negative keywords.
-      # Requires ads:read.
+      # Also for a Microsoft Advertising ad account (the ad set id as the
+      # tree gives it, campaign-adgroup). Requires ads:read.
       def keywords(ad_account_id:, external_campaign_id: nil, external_ad_set_id: nil)
         @client.request(
           "GET", "/ads/google/keywords",
@@ -1800,7 +1910,8 @@ module OmniSocials
         )
       end
 
-      # GET /ads/google/labels. Requires ads:read.
+      # GET /ads/google/labels. Also for a Microsoft Advertising ad account.
+      # Requires ads:read.
       def labels(ad_account_id:)
         @client.request("GET", "/ads/google/labels", query: { "ad_account_id" => ad_account_id })
       end

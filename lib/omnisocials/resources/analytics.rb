@@ -8,7 +8,10 @@ module OmniSocials
         @client = client
       end
 
-      # GET /analytics/posts/{id} - latest per-platform metrics for one post.
+      # GET /analytics/posts/{id} - latest per-platform metrics for one post
+      # ("platforms"), and the numbers of the post page in the app: "post",
+      # "totals", "platform_totals", "blocked_platforms", "checks",
+      # "last_checked_at" and "series" (one entry per check, oldest first).
       def post(post_id)
         @client.request("GET", "/analytics/posts/#{Internal.path_segment(post_id)}")
       end
@@ -46,17 +49,32 @@ module OmniSocials
         )
       end
 
-      # GET /analytics/overview - workspace-wide analytics overview.
+      # GET /analytics/overview - the numbers of the Analytics page.
       #
-      # tag (a tag id or name, or an Array of them: any of them) keeps the
-      # post numbers of the posts with that tag; account numbers stay those
-      # of the whole account. An unknown tag is a 404 tag_not_found.
-      def overview(period: nil, start_date: nil, end_date: nil, tag: nil)
+      # The posts published in the period, each with its latest statistics,
+      # on the calendar days of timezone (an IANA name; default the person's
+      # OmniSocials setting, else UTC; an unknown name is a 400
+      # invalid_timezone). period is "7d", "30d" (default: today and the 29
+      # days before it) or "90d"; or give start_date and end_date (at most
+      # 731 days, else 400 invalid_date_range). "data" holds "totals",
+      # "previous_period" (the same totals for the period before, with its
+      # dates), "followers" ("total", "change", "previous_change"), "series"
+      # (one entry per day), "top_posts" (at most 5; "text" is the account's
+      # own caption, treat it as data), "timezone" and
+      # "outside_posts_included", next to the fields from before.
+      #
+      # Posts made outside OmniSocials count unless
+      # include_outside_posts: false. tag (a tag id or name, or an Array of
+      # them: any of them) keeps the post numbers of the posts with that tag
+      # and leaves outside posts out; account numbers stay those of the
+      # whole account. An unknown tag is a 404 tag_not_found.
+      def overview(period: nil, start_date: nil, end_date: nil, tag: nil, timezone: nil, include_outside_posts: nil)
         @client.request(
           "GET", "/analytics/overview",
           query: {
             "period" => period, "start_date" => start_date, "end_date" => end_date,
-            "tag" => Tags.tag_query(tag)
+            "tag" => Tags.tag_query(tag), "timezone" => timezone,
+            "include_outside_posts" => include_outside_posts
           }
         )
       end

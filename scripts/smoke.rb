@@ -26,6 +26,9 @@
 #   limit in the error body
 # - ads calls send the right method, path and body; a call that can start ad
 #   spend is sent once after a 502 or a lost connection, a read is retried
+# - ads.creatives calls send the right method, path, query and body;
+#   creatives.make (it spends credits) is sent once after a 502 or a lost
+#   connection and retried after a 429
 # - accounts.update sends only the x_statistics keys given (nil is sent as
 #   null), analytics.refresh_post is sent once after a 502 or a lost
 #   connection and retried after a 429, and credits.get GETs /credits
@@ -146,7 +149,7 @@ EXPECTED_SURFACE = {
     post: [[:req, :post_id]],
     refresh_post: [[:req, :post_id]],
     posts: [[:req, :ids]],
-    overview: kw(%i[period start_date end_date tag]),
+    overview: kw(%i[period start_date end_date tag timezone include_outside_posts]),
     accounts: kw(%i[platform date]),
     best_times: [[:keyreq, :platform], [:key, :timezone]],
     tags: kw(%i[start_date end_date platform min_posts])
@@ -222,6 +225,16 @@ EXPECTED_DRAFTS_SURFACE = {
   delete: [[:req, :group_id]],
   attach_account: [%i[req group_id], %i[keyreq platform], %i[keyreq ad_account_id]],
   launch: [[:req, :group_id]] + kw(%i[confirm_budget_amount confirm_budget_amounts])
+}.freeze
+
+# Ads > Creatives (2026-12-01): one method per route of
+# backend/routes/api/v1/adsCreatives.js.
+EXPECTED_CREATIVES_SURFACE = {
+  types: [],
+  make: [%i[keyreq ad_type]] + kw(%i[brief example_id]),
+  list: kw(%i[batch_id limit before]),
+  get: [[:req, :creative_id]],
+  delete: [[:req, :creative_id]]
 }.freeze
 
 # The Ads API parity sub-resources (2026-11-05): one method per route of
@@ -439,6 +452,17 @@ def check_client_surface
     ok(
       actual == expected_params,
       "client.ads.drafts.#{method_name} params match " \
+      "(#{actual.inspect} vs #{expected_params.inspect})"
+    )
+  end
+
+  creatives = client.ads.creatives
+  ok(creatives.is_a?(OmniSocials::Resources::AdCreatives), "client.ads.creatives exists")
+  EXPECTED_CREATIVES_SURFACE.each do |method_name, expected_params|
+    actual = creatives.method(method_name).parameters.map { |kind, name| [kind, name] }
+    ok(
+      actual == expected_params,
+      "client.ads.creatives.#{method_name} params match " \
       "(#{actual.inspect} vs #{expected_params.inspect})"
     )
   end
@@ -876,6 +900,12 @@ def check_tags_bodies(fake)
       { "period" => "30d", "tag" => "Question,Listicle" },
     "analytics.overview joins a tag Array with commas"
   )
+  analytics.overview(period: "7d", timezone: "Europe/Amsterdam", include_outside_posts: false)
+  ok(
+    OmniSocials::Internal.serialize_query(fake.last.query) ==
+      { "period" => "7d", "timezone" => "Europe/Amsterdam", "include_outside_posts" => "false" },
+    "analytics.overview sends timezone and include_outside_posts (false kept)"
+  )
 
   posts = OmniSocials::Resources::Posts.new(fake)
   posts.list(tag: 7)
@@ -1043,6 +1073,48 @@ def check_ads_bodies(fake)
     fake.last.method == "GET" && fake.last.path == "/ads/campaigns" &&
       OmniSocials::Internal.serialize_query(fake.last.query) == { "status" => "active", "limit" => "5" },
     "ads.list sends only the given filters"
+  )
+
+  ads.creatives.types
+  ok(
+    fake.last.method == "GET" && fake.last.path == "/ads/creatives/types" && fake.last.retry_on.nil?,
+    "ads.creatives.types GETs /ads/creatives/types"
+  )
+  ads.creatives.make(ad_type: "testimonial", brief: "Quote: fake")
+  ok(
+    fake.last.method == "POST" && fake.last.path == "/ads/creatives" &&
+      fake.last.json == { "ad_type" => "testimonial", "brief" => "Quote: fake" },
+    "ads.creatives.make POSTs ad_type and brief (example_id left out)"
+  )
+  ok(fake.last.retry_on == :rate_limit, "ads.creatives.make retries a 429 only (it spends credits)")
+  ads.creatives.make(ad_type: "offer", example_id: "offer-1")
+  ok(
+    fake.last.json == { "ad_type" => "offer", "example_id" => "offer-1" },
+    "ads.creatives.make sends example_id when given"
+  )
+  ads.creatives.list(batch_id: "b-1", limit: 60, before: "2026-12-01T10:00:00Z")
+  ok(
+    fake.last.method == "GET" && fake.last.path == "/ads/creatives" &&
+      OmniSocials::Internal.serialize_query(fake.last.query) ==
+        { "batch_id" => "b-1", "limit" => "60", "before" => "2026-12-01T10:00:00Z" } &&
+      fake.last.retry_on.nil?,
+    "ads.creatives.list sends batch_id, limit and before"
+  )
+  ads.creatives.list
+  ok(
+    OmniSocials::Internal.serialize_query(fake.last.query).nil?,
+    "ads.creatives.list without filters sends no query"
+  )
+  ads.creatives.get("c 1/x")
+  ok(
+    fake.last.method == "GET" && fake.last.path == "/ads/creatives/c%201%2Fx",
+    "ads.creatives.get GETs /ads/creatives/{id} with the id encoded"
+  )
+  ads.creatives.delete("c-1")
+  ok(
+    fake.last.method == "DELETE" && fake.last.path == "/ads/creatives/c-1" &&
+      fake.last.json.nil? && fake.last.retry_on.nil?,
+    "ads.creatives.delete DELETEs /ads/creatives/{id}"
   )
 
   check_ads_parity_bodies(ads, fake)
@@ -1278,7 +1350,7 @@ end
 
 def http_response(status, body = "", headers = {})
   reason = {
-    200 => "OK", 201 => "Created", 204 => "No Content", 404 => "Not Found", 409 => "Conflict",
+    200 => "OK", 201 => "Created", 202 => "Accepted", 204 => "No Content", 404 => "Not Found", 409 => "Conflict",
     429 => "Too Many Requests", 500 => "Internal Server Error", 502 => "Bad Gateway"
   }.fetch(status)
   all = { "Connection" => "close" }
@@ -1477,6 +1549,7 @@ def check_ads_transport
   )
   money_calls = {
     "drafts.launch" => ->(ads) { ads.drafts.launch("g-1", confirm_budget_amount: 10) },
+    "creatives.make" => ->(ads) { ads.creatives.make(ad_type: "testimonial", brief: "Quote: fake") },
     "activate" => ->(ads) { ads.activate(7, 25) },
     "activate_multi" => ->(ads) { ads.activate_multi([7, 8], 25) },
     "resume" => ->(ads) { ads.resume(7) },
@@ -1535,6 +1608,34 @@ def check_ads_transport
     ok(requests.length == 2, "ads.activate after a 429 is retried")
   end
 
+  with_scripted_server([:drop]) do |port, requests|
+    assert_raises(OmniSocials::APIConnectionError, "a lost connection on ads.creatives.make raises") do
+      ads_client(port).ads.creatives.make(ad_type: "testimonial")
+    end
+    ok(requests.length == 1, "ads.creatives.make after a lost connection is sent exactly once")
+  end
+
+  with_scripted_server(
+    [http_response(429, '{"error":{"code":"rate_limited"}}', { "Retry-After" => "0" }),
+     http_response(202, '{"data":{"batch_id":"b-1","credits_used":3,"creatives":[]}}')]
+  ) do |port, requests|
+    result = ads_client(port).ads.creatives.make(ad_type: "testimonial", brief: "Quote: fake")
+    ok(
+      requests.length == 2 && requests[1].start_with?("POST /ads/creatives HTTP/1.1") &&
+        requests[1].end_with?('{"ad_type":"testimonial","brief":"Quote: fake"}') &&
+        result["data"]["credits_used"] == 3,
+      "ads.creatives.make after a 429 is retried and reads the 202"
+    )
+  end
+
+  with_scripted_server([bad_gateway, http_response(200, '{"data":{"creatives":[],"next_before":null}}')]) do |port, requests|
+    ads_client(port).ads.creatives.list(batch_id: "b-1")
+    ok(
+      requests.length == 2 && requests[1].start_with?("GET /ads/creatives?batch_id=b-1 HTTP/1.1"),
+      "ads.creatives.list (a read) after a 502 is retried"
+    )
+  end
+
   with_scripted_server([bad_gateway, http_response(200, '{"data":{"ok":true}}')]) do |port, requests|
     result = ads_client(port).ads.capabilities
     ok(
@@ -1560,6 +1661,8 @@ end
 # Every method that puts a caller-supplied id into the request path:
 # [resource class, method, HTTP method, path before the id, path after the id].
 ID_PATHS = [
+  [OmniSocials::Resources::AdCreatives, :get, "GET", "/ads/creatives/", ""],
+  [OmniSocials::Resources::AdCreatives, :delete, "DELETE", "/ads/creatives/", ""],
   [OmniSocials::Resources::Accounts, :get, "GET", "/accounts/", ""],
   [OmniSocials::Resources::Analytics, :post, "GET", "/analytics/posts/", ""],
   [OmniSocials::Resources::FeatureRequests, :get, "GET", "/feature-requests/", ""],
@@ -1641,6 +1744,9 @@ def check_path_segments
     end
     assert_raises(ArgumentError, "ads.get(#{bad.inspect}) raises ArgumentError") do
       client.ads.get(bad)
+    end
+    assert_raises(ArgumentError, "ads.creatives.get(#{bad.inspect}) raises ArgumentError") do
+      client.ads.creatives.get(bad)
     end
     assert_raises(ArgumentError, "automations.event_story(#{bad.inspect}, ...) raises ArgumentError") do
       client.automations.event_story(bad, "5521")
@@ -1760,6 +1866,27 @@ def check_automation_results_transport
   end
 end
 
+# GET /analytics/posts/{id} since 2026-12-05: the post page's numbers come
+# back next to "platforms", untouched.
+POST_RESULTS = <<~'JSON'.strip
+  {"data":{"post_id":"42","platforms":{"instagram":{"platform":"instagram","platform_post_id":"ig1","metrics":{"views":1000,"likes":40,"comments":5,"shares":3},"thread_parts":1,"collected_at":"2026-12-02T09:00:00Z"},"facebook":{"platform":"facebook","platform_post_id":"fb1","metrics":{"likes":12},"thread_parts":1,"collected_at":"2026-12-01T11:00:09Z"}},"post":{"id":"42","type":"reel","text":"Five layouts for a calm feed","picture":"https://cdn.example.com/cover.jpg","video":true,"video_url":null,"channels":["instagram","facebook"],"published_at":"2026-12-01T09:00:00.000Z","app_url":"https://app.omnisocials.com/posts/42","post_urls":{"instagram":"https://www.instagram.com/reel/abc/"}},"totals":{"views":1000,"likes":52,"comments":5,"shares":3,"engagements":60,"engagement_rate":4.8},"platform_totals":{"instagram":{"views":1000,"likes":40,"comments":5,"shares":3,"engagements":48,"engagement_rate":4.8},"facebook":{"views":0,"likes":12,"comments":0,"shares":0,"engagements":12,"engagement_rate":0}},"blocked_platforms":["facebook"],"checks":2,"last_checked_at":"2026-12-02T09:00:00.000Z","series":[{"checked_at":"2026-12-01T11:00:09.000Z","views":800,"likes":42,"comments":4,"shares":0,"engagements":46,"engagement_rate":4.25,"platforms":{"instagram":{"views":800,"likes":30,"comments":4,"shares":0,"engagements":34},"facebook":{"views":0,"likes":12,"comments":0,"shares":0,"engagements":12}}},{"checked_at":"2026-12-02T09:00:00.000Z","views":1000,"likes":52,"comments":5,"shares":3,"engagements":60,"engagement_rate":4.8,"platforms":{"instagram":{"views":1000,"likes":40,"comments":5,"shares":3,"engagements":48},"facebook":{"views":0,"likes":12,"comments":0,"shares":0,"engagements":12}}}]}}
+JSON
+
+def check_post_results_transport
+  puts "One post's numbers (scripted loopback server):"
+  with_scripted_server([http_response(200, POST_RESULTS)]) do |port, requests|
+    result = ads_client(port).analytics.post("42")
+    ok(requests[0].start_with?("GET /analytics/posts/42 HTTP/1.1"), "analytics.post sends GET /analytics/posts/42")
+    d = result["data"]
+    ok(d == JSON.parse(POST_RESULTS)["data"], "analytics.post returns the answer untouched")
+    ok(d["post"]["text"] == "Five layouts for a calm feed" && d["post"]["video_url"].nil?, "analytics.post carries the post")
+    ok(d["totals"]["views"] == 1000 && d["totals"]["engagement_rate"] == 4.8, "analytics.post carries the totals")
+    ok(d["blocked_platforms"] == ["facebook"] && d["checks"] == 2, "analytics.post carries blocked_platforms and checks")
+    last = d["series"].last.reject { |k, _| %w[checked_at platforms].include?(k) }
+    ok(last == d["totals"], "the last check equals the totals")
+  end
+end
+
 check_client_surface
 check_construction_guards
 check_body_building
@@ -1767,6 +1894,7 @@ check_webhook_verification
 check_live_transport
 check_x_statistics_transport
 check_automation_results_transport
+check_post_results_transport
 check_path_segments
 
 puts "\nAll #{$checks} checks passed."
