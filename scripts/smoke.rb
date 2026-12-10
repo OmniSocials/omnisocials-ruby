@@ -35,9 +35,15 @@
 # - automations.results, automations.event_story and the automations.list_events
 #   filter and outcome send the right path and query, and actions.dm.button
 #   (and button: nil) reach the body
+# - calendar_notes calls send the right method, path, query and body; update
+#   sends description, time, format and posted_url as null when given nil and
+#   leaves them out when not given, and delete returns the body
 # - every id goes into the request path as one percent-encoded segment, so an
 #   id with "/", "?", "#" or ".." cannot reach another endpoint, and an id of
 #   "", "." or ".." raises ArgumentError before anything is sent
+# - saved_texts calls send the right method, path, query and body (button: nil
+#   is sent as null on update and left out when not given), and against the
+#   loopback server the answers come back parsed and delete returns nil (204)
 
 require "json"
 require "openssl"
@@ -130,6 +136,22 @@ EXPECTED_SURFACE = {
     update: [[:req, :hashtag_set_id]] + kw(%i[name hashtags]),
     delete: [[:req, :hashtag_set_id]]
   },
+  saved_texts: {
+    list: [%i[key kind]],
+    get: [[:req, :saved_text_id]],
+    create: [%i[keyreq kind], %i[keyreq name], %i[keyreq text], %i[key button]],
+    update: [[:req, :saved_text_id]] + kw(%i[name text button]),
+    delete: [[:req, :saved_text_id]]
+  },
+  calendar_notes: {
+    list: kw(%i[start_date end_date kind state timezone]),
+    get: [[:req, :note_id], [:key, :timezone]],
+    create: [%i[keyreq title], %i[keyreq date]] +
+            kw(%i[kind time timezone channels format description remind color]),
+    update: [[:req, :note_id]] +
+            kw(%i[title description date time timezone channels format remind color posted posted_url]),
+    delete: [[:req, :note_id]]
+  },
   tags: {
     list: [],
     create: [%i[keyreq name], %i[key color]],
@@ -187,6 +209,8 @@ EXPECTED_SURFACE = {
             kw(%i[name budget confirm_budget_amount targeting schedule objective settings]),
     bulk_status: [%i[keyreq campaign_ids], %i[keyreq status], %i[key confirm_budget_amount]],
     duplicate: [[:req, :campaign_id], %i[key name]],
+    second_chance: [[:req, :campaign_id], %i[keyreq ad_ids], %i[keyreq daily_amount]] +
+                   kw(%i[start_at duration_days keep_engagement]),
     activate: [%i[req campaign_id], %i[req confirm_budget_amount]],
     activate_multi: [%i[req campaign_ids], %i[req confirm_budget_amount]],
     pause: [[:req, :campaign_id]],
@@ -216,10 +240,11 @@ EXPECTED_SURFACE = {
 }.freeze
 
 DRAFT_KEYS = [%i[keyreq objective], %i[keyreq platforms], %i[keyreq budget],
-              %i[keyreq targeting], %i[keyreq ads], %i[key name], %i[key schedule]].freeze
+              %i[keyreq targeting], %i[key ads], %i[key name], %i[key schedule],
+              %i[key tracking_tags], %i[key ad_sets]].freeze
 EXPECTED_DRAFTS_SURFACE = {
   defaults: [],
-  create: DRAFT_KEYS,
+  create: DRAFT_KEYS + [%i[key batch_id]],
   get: [[:req, :group_id]],
   update: [[:req, :group_id]] + DRAFT_KEYS,
   delete: [[:req, :group_id]],
@@ -281,11 +306,11 @@ ADS_PARITY_SURFACE = {
   audiences: {
     list: keyreq(:ad_account_id) + kw(%i[cursor]),
     create: keyreq(:ad_account_id, :name) +
-            kw(%i[description kind lookalike customer_file_source schema rows]),
+            kw(%i[description kind lookalike customer_file_source schema rows consent_confirmed]),
     get: req(:audience_id) + keyreq(:ad_account_id),
     update: req(:audience_id) + keyreq(:ad_account_id) + kw(%i[name description]),
     delete: req(:audience_id) + keyreq(:ad_account_id),
-    add_members: req(:audience_id) + keyreq(:ad_account_id, :schema, :rows),
+    add_members: req(:audience_id) + keyreq(:ad_account_id, :schema, :rows) + kw(%i[consent_confirmed]),
     remove_members: req(:audience_id) + keyreq(:ad_account_id, :schema, :rows),
     add_companies: req(:audience_id) + keyreq(:ad_account_id, :companies)
   },
@@ -306,8 +331,13 @@ ADS_PARITY_SURFACE = {
   conversions: {
     destinations: keyreq(:ad_account_id),
     goals: keyreq(:ad_account_id),
-    create_custom: keyreq(:ad_account_id, :name, :destination_id) + kw(%i[event url_contains]),
-    send_events: keyreq(:ad_account_id, :destination_id, :events)
+    create_custom: keyreq(:ad_account_id, :name, :destination_id) + kw(%i[event url_contains link_all_campaigns]),
+    send_events: keyreq(:ad_account_id, :destination_id, :events) + kw(%i[test]),
+    send_routed: keyreq(:events) + kw(%i[test]),
+    list_routes: [],
+    set_route: keyreq(:event_name, :ad_account_id, :destination_id) + kw(%i[network_event]),
+    delete_route: req(:route_id),
+    log: kw(%i[limit before])
   },
   insights: {
     query: keyreq(:ad_account_id) + kw(%i[level ids metrics breakdowns from to time_increment]),
@@ -340,11 +370,11 @@ ADS_PARITY_SURFACE = {
     runs: req(:rule_id) + kw(%i[limit])
   },
   results: {
-    list: kw(%i[from to campaign_id metric]),
+    list: kw(%i[from to campaign_id metric ad_id]),
     upload: req(:rows),
-    totals: kw(%i[from to campaign_id]),
+    totals: kw(%i[from to campaign_id ad_id]),
     metrics: [],
-    put_metric: req(:key) + kw(%i[label unit formula])
+    put_metric: req(:key) + kw(%i[label unit formula main])
   },
   media: {
     list: keyreq(:ad_account_id) + kw(%i[type cursor]),
@@ -420,7 +450,7 @@ def check_ads_parity_surface(ads)
     public_methods = namespace.class.public_instance_methods(false).sort
     ok(public_methods == methods.keys.sort, "client.ads.#{sub} has exactly the listed methods")
   end
-  ok(count == 108, "108 parity methods (one per route of adsParity.js)")
+  ok(count == 113, "113 parity methods (one per route of adsParity.js)")
 end
 
 def check_client_surface
@@ -756,6 +786,8 @@ def check_body_building
   end
 
   check_tags_bodies(fake)
+  check_saved_texts_bodies(fake)
+  check_calendar_notes_bodies(fake)
   check_feature_requests_bodies(fake)
   check_ads_bodies(fake)
   check_automation_results_bodies(fake)
@@ -856,6 +888,46 @@ def check_automation_results_bodies(fake)
   )
 end
 
+def check_saved_texts_bodies(fake)
+  puts "Saved texts bodies:"
+  saved = OmniSocials::Resources::SavedTexts.new(fake)
+  saved.list
+  ok(
+    fake.last.method == "GET" && fake.last.path == "/saved-texts" &&
+      OmniSocials::Internal.serialize_query(fake.last.query).nil?,
+    "saved_texts.list GETs /saved-texts with no query"
+  )
+  saved.list(kind: "first_comment")
+  ok(fake.last.query == { "kind" => "first_comment" }, "saved_texts.list sends kind")
+  saved.get("12")
+  ok(fake.last.method == "GET" && fake.last.path == "/saved-texts/12", "saved_texts.get GETs /saved-texts/{id}")
+  saved.create(kind: "dm", name: "Guide DM", text: "Here's the guide\nTap the button below.",
+               button: { "title" => "Get the guide", "url" => "https://example.com/guide" })
+  ok(
+    fake.last.method == "POST" && fake.last.path == "/saved-texts" &&
+      fake.last.json == { "kind" => "dm", "name" => "Guide DM", "text" => "Here's the guide\nTap the button below.",
+                          "button" => { "title" => "Get the guide", "url" => "https://example.com/guide" } },
+    "saved_texts.create POSTs kind, name, text and button"
+  )
+  saved.create(kind: "first_comment", name: "Links", text: "Links in bio")
+  ok(
+    fake.last.json == { "kind" => "first_comment", "name" => "Links", "text" => "Links in bio" },
+    "saved_texts.create leaves button out when not given"
+  )
+  saved.update("12", name: "Guide")
+  ok(
+    fake.last.method == "PATCH" && fake.last.path == "/saved-texts/12" && fake.last.json == { "name" => "Guide" },
+    "saved_texts.update PATCHes only the given keys (button left out)"
+  )
+  saved.update("12", text: "Here's the guide: https://example.com/guide", button: nil)
+  ok(
+    fake.last.json == { "text" => "Here's the guide: https://example.com/guide", "button" => nil },
+    "saved_texts.update(button: nil) sends an explicit null (removes the button)"
+  )
+  saved.delete("12")
+  ok(fake.last.method == "DELETE" && fake.last.path == "/saved-texts/12", "saved_texts.delete DELETEs /saved-texts/{id}")
+end
+
 def check_tags_bodies(fake)
   puts "Tags bodies:"
   tags = OmniSocials::Resources::Tags.new(fake)
@@ -934,6 +1006,85 @@ def check_tags_bodies(fake)
   ok(fake.last.json == { "link_url" => nil }, "posts.update(link_url: nil) sends an explicit null (removes the card)")
 end
 
+def check_calendar_notes_bodies(fake)
+  puts "Calendar notes bodies:"
+  notes = OmniSocials::Resources::CalendarNotes.new(fake)
+  notes.list
+  ok(
+    fake.last.method == "GET" && fake.last.path == "/calendar/notes" &&
+      OmniSocials::Internal.serialize_query(fake.last.query).nil?,
+    "calendar_notes.list GETs /calendar/notes with no query when no filter is given"
+  )
+  notes.list(start_date: "2026-12-01", end_date: "2026-12-31", state: "due", timezone: "Europe/Amsterdam")
+  ok(
+    OmniSocials::Internal.serialize_query(fake.last.query) ==
+      { "start_date" => "2026-12-01", "end_date" => "2026-12-31", "state" => "due",
+        "timezone" => "Europe/Amsterdam" },
+    "calendar_notes.list sends the dates, state and timezone"
+  )
+  notes.list(kind: "note")
+  ok(
+    OmniSocials::Internal.serialize_query(fake.last.query) == { "kind" => "note" },
+    "calendar_notes.list sends kind"
+  )
+  notes.get("n 1/x", timezone: "UTC")
+  ok(
+    fake.last.method == "GET" && fake.last.path == "/calendar/notes/n%201%2Fx" &&
+      OmniSocials::Internal.serialize_query(fake.last.query) == { "timezone" => "UTC" },
+    "calendar_notes.get GETs /calendar/notes/{encoded id}?timezone=UTC"
+  )
+  notes.create(
+    kind: "manual_post", title: "Poll: which colour next?", date: "2026-12-12", time: "18:00",
+    timezone: "Europe/Amsterdam", channels: %w[instagram whatsapp], format: "Story with a poll"
+  )
+  ok(
+    fake.last.method == "POST" && fake.last.path == "/calendar/notes" &&
+      fake.last.json == {
+        "kind" => "manual_post", "title" => "Poll: which colour next?", "date" => "2026-12-12",
+        "time" => "18:00", "timezone" => "Europe/Amsterdam", "channels" => %w[instagram whatsapp],
+        "format" => "Story with a poll"
+      },
+    "calendar_notes.create POSTs /calendar/notes with only the given keys"
+  )
+  notes.create(title: "Team offsite", date: "2026-12-15", color: "#FFE895", remind: false)
+  ok(
+    fake.last.json == { "title" => "Team offsite", "date" => "2026-12-15", "remind" => false, "color" => "#FFE895" },
+    "calendar_notes.create keeps remind: false"
+  )
+  notes.update("n 1/x", time: nil)
+  ok(
+    fake.last.method == "PATCH" && fake.last.path == "/calendar/notes/n%201%2Fx" &&
+      fake.last.json == { "time" => nil },
+    "calendar_notes.update(time: nil) sends an explicit null and nothing else"
+  )
+  notes.update("7", description: nil, format: nil, posted_url: nil)
+  ok(
+    fake.last.json == { "description" => nil, "format" => nil, "posted_url" => nil },
+    "calendar_notes.update sends description, format and posted_url as null"
+  )
+  notes.update("7", color: nil)
+  ok(fake.last.json == { "color" => nil }, "calendar_notes.update(color: nil) sends an explicit null")
+  notes.update("7", title: "Poll: which colour?")
+  ok(fake.last.json == { "title" => "Poll: which colour?" }, "calendar_notes.update leaves out what is not given")
+  notes.update("7", posted: true, posted_url: "https://www.instagram.com/stories/omnisocials/1234567890")
+  ok(
+    fake.last.json == { "posted" => true, "posted_url" => "https://www.instagram.com/stories/omnisocials/1234567890" },
+    "calendar_notes.update sends posted: true with the link"
+  )
+  notes.update("7", posted: false)
+  ok(fake.last.json == { "posted" => false }, "calendar_notes.update keeps posted: false (undo)")
+  notes.update("7", date: "2026-12-13", timezone: "Europe/Amsterdam", channels: %w[instagram])
+  ok(
+    fake.last.json == { "date" => "2026-12-13", "timezone" => "Europe/Amsterdam", "channels" => %w[instagram] },
+    "calendar_notes.update sends a move with its timezone and the new channel list"
+  )
+  notes.delete("n 1/x")
+  ok(
+    fake.last.method == "DELETE" && fake.last.path == "/calendar/notes/n%201%2Fx",
+    "calendar_notes.delete DELETEs /calendar/notes/{encoded id}"
+  )
+end
+
 def check_feature_requests_bodies(fake)
   puts "Limits and feature request bodies:"
   limits = OmniSocials::Resources::Limits.new(fake)
@@ -1006,6 +1157,65 @@ def check_ads_bodies(fake)
       fake.last.json == DRAFT,
     "ads.drafts.update PUTs the full body with the group id encoded"
   )
+
+  # schedule.start_at: a string sets the planned start, nil removes it (sent
+  # as null), left out keeps it.
+  ["2026-12-10T07:00:00-05:00", nil].each do |start_at|
+    ads.drafts.update("g-1", **draft_kwargs.merge(schedule: { "duration_days" => 7, "start_at" => start_at }))
+    ok(
+      fake.last.json["schedule"] == { "duration_days" => 7, "start_at" => start_at },
+      "ads.drafts.update sends schedule.start_at #{start_at.inspect}"
+    )
+  end
+  ads.drafts.update("g-1", **draft_kwargs.merge(schedule: { "duration_days" => 7 }))
+  ok(!fake.last.json["schedule"].key?("start_at"), "ads.drafts.update leaves start_at out when not given")
+
+  # tracking_tags: false switches the utm tags off, left out keeps the choice.
+  ads.drafts.update("g-1", **draft_kwargs.merge(tracking_tags: false))
+  ok(fake.last.json["tracking_tags"] == false, "ads.drafts.update sends tracking_tags false")
+  ads.drafts.create(**draft_kwargs)
+  ok(!fake.last.json.key?("tracking_tags"), "ads.drafts.create leaves tracking_tags out when not given")
+
+  # batch_id: one review for several drafts; create sends it, update has none.
+  ok(!fake.last.json.key?("batch_id"), "ads.drafts.create leaves batch_id out when not given")
+  ads.drafts.create(**draft_kwargs.merge(batch_id: "0b7d4c1e-5a2f-4e8b-9c3d-7f6a5e4d3c2b"))
+  ok(fake.last.json["batch_id"] == "0b7d4c1e-5a2f-4e8b-9c3d-7f6a5e4d3c2b", "ads.drafts.create sends batch_id")
+
+  # ad_sets: several ad sets in one draft; an empty or missing ads is left out.
+  sets = [
+    { "name" => "Price", "budget_amount" => 10, "ads" => DRAFT["ads"] },
+    { "name" => "Story", "budget_amount" => 15, "budget_amounts" => { "linkedin" => 25 }, "ads" => DRAFT["ads"] }
+  ]
+  without_ads = draft_kwargs.reject { |key, _| key == :ads }
+  ads.drafts.create(**without_ads.merge(ad_sets: sets))
+  ok(
+    fake.last.json == DRAFT.reject { |key, _| key == "ads" }.merge("ad_sets" => sets),
+    "ads.drafts.create sends ad_sets and no ads"
+  )
+  ads.drafts.update("g-1", **draft_kwargs.merge(ads: [], ad_sets: [{ "key" => "k-1" }.merge(sets[0])]))
+  ok(
+    !fake.last.json.key?("ads") && fake.last.json["ad_sets"] == [{ "key" => "k-1" }.merge(sets[0])],
+    "ads.drafts.update sends ad_sets with the key and leaves an empty ads out"
+  )
+  ads.drafts.create(**draft_kwargs)
+  ok(!fake.last.json.key?("ad_sets"), "ads.drafts.create leaves ad_sets out when not given")
+
+  # Results per ad: ad_id on list and totals, ad rows pass through, main on a metric.
+  ads.results.list(ad_id: "4812", from: "2026-12-01")
+  ok(
+    fake.last.path == "/ads/campaign-results" && fake.last.query["ad_id"] == "4812",
+    "ads.results.list sends ad_id"
+  )
+  ads.results.totals(ad_id: "4812")
+  ok(fake.last.query["ad_id"] == "4812", "ads.results.totals sends ad_id")
+  result_rows = [
+    { "day" => "2026-12-01", "metric" => "qualified_leads", "value" => 3, "utm_content" => "4812" },
+    { "day" => "2026-12-01", "metric" => "qualified_leads", "value" => 1, "ad_id" => "4813" }
+  ]
+  ads.results.upload(result_rows)
+  ok(fake.last.json == { "rows" => result_rows }, "ads.results.upload sends ad rows as they are")
+  ads.results.put_metric("qualified_leads", main: true)
+  ok(fake.last.json == { "main" => true }, "ads.results.put_metric sends main")
 
   ads.drafts.launch("g-1", confirm_budget_amount: 10)
   ok(
@@ -1183,19 +1393,82 @@ def check_ads_parity_bodies(ads, fake)
   )
   ok(fake.last.json["accept_terms"] == true, "ads.lead_forms.create sends accept_terms")
   ads.audiences.create(ad_account_id: 3, name: "Buyers", customer_file_source: "user_provided",
-                       schema: ["email"], rows: [["fake-hash-2"]])
+                       schema: ["email"], rows: [["fake-hash-2"]], consent_confirmed: true)
   ok(
     fake.last.json == {
       "ad_account_id" => 3, "name" => "Buyers", "customer_file_source" => "user_provided",
-      "schema" => ["email"], "rows" => [["fake-hash-2"]]
+      "schema" => ["email"], "rows" => [["fake-hash-2"]], "consent_confirmed" => true
     },
-    "ads.audiences.create sends the first members"
+    "ads.audiences.create sends the first members with consent_confirmed"
+  )
+  ads.audiences.add_members("aud 1", ad_account_id: 3, schema: ["email"], rows: [["fake-hash-1"]],
+                                     consent_confirmed: true)
+  ok(
+    fake.last.method == "POST" && fake.last.path == "/ads/audiences/aud%201/members" &&
+      fake.last.json == {
+        "ad_account_id" => 3, "schema" => ["email"], "rows" => [["fake-hash-1"]], "consent_confirmed" => true
+      },
+    "ads.audiences.add_members sends consent_confirmed"
+  )
+  ads.conversions.send_events(ad_account_id: 3, destination_id: "px1", events: [{ "event_name" => "Purchase" }])
+  ok(
+    fake.last.path == "/ads/conversions/events" && !fake.last.json.key?("test"),
+    "ads.conversions.send_events leaves test out when not set"
+  )
+  ads.conversions.send_events(ad_account_id: 3, destination_id: "px1", events: [{ "event_name" => "Purchase" }],
+                              test: true)
+  ok(fake.last.json["test"] == true, "ads.conversions.send_events sends test")
+  ads.conversions.send_routed(events: [{ "event_name" => "Purchase", "event_id" => "o-1" }])
+  ok(
+    fake.last.method == "POST" && fake.last.path == "/ads/conversions/send" &&
+      fake.last.json == { "events" => [{ "event_name" => "Purchase", "event_id" => "o-1" }] },
+    "ads.conversions.send_routed sends the events with no ad account and leaves test out"
+  )
+  ads.conversions.send_routed(events: [{ "event_name" => "Purchase" }], test: true)
+  ok(fake.last.json["test"] == true, "ads.conversions.send_routed sends test")
+  ads.conversions.list_routes
+  ok(
+    fake.last.method == "GET" && fake.last.path == "/ads/conversions/routes",
+    "ads.conversions.list_routes reads the routes"
+  )
+  ads.conversions.set_route(event_name: "Purchase", ad_account_id: 3, destination_id: "px1")
+  ok(
+    fake.last.method == "PUT" && fake.last.path == "/ads/conversions/routes" &&
+      fake.last.json == { "event_name" => "Purchase", "ad_account_id" => 3, "destination_id" => "px1" },
+    "ads.conversions.set_route leaves network_event out when not set"
+  )
+  ads.conversions.set_route(event_name: "Purchase", ad_account_id: 3, destination_id: "px1",
+                            network_event: "CompletePayment")
+  ok(fake.last.json["network_event"] == "CompletePayment", "ads.conversions.set_route sends network_event")
+  ads.conversions.delete_route(42)
+  ok(
+    fake.last.method == "DELETE" && fake.last.path == "/ads/conversions/routes/42",
+    "ads.conversions.delete_route sends DELETE with the route id"
+  )
+  ads.conversions.log(limit: 20, before: 900)
+  ok(
+    fake.last.method == "GET" && fake.last.path == "/ads/conversions/log" &&
+      fake.last.query == { "limit" => 20, "before" => 900 },
+    "ads.conversions.log sends limit and before in the query"
   )
   ads.update(7, objective: "lead_generation", settings: { "lead_form_id" => "lf-1" })
   ok(
     fake.last.method == "PATCH" && fake.last.path == "/ads/campaigns/7" &&
       fake.last.json == { "objective" => "lead_generation", "settings" => { "lead_form_id" => "lf-1" } },
     "ads.update sends the objective and settings of a draft"
+  )
+  ads.second_chance(7, ad_ids: [812, 815], daily_amount: 10, keep_engagement: true)
+  ok(
+    fake.last.method == "POST" && fake.last.path == "/ads/campaigns/7/second-chance" &&
+      fake.last.json == { "ad_ids" => [812, 815], "daily_amount" => 10, "keep_engagement" => true },
+    "ads.second_chance sends the ads and the amount, and leaves start_at and duration_days out"
+  )
+  ads.second_chance(7, ad_ids: [812], daily_amount: 12.5, start_at: "2026-12-12T08:00:00Z", duration_days: 7)
+  ok(
+    fake.last.json == {
+      "ad_ids" => [812], "daily_amount" => 12.5, "start_at" => "2026-12-12T08:00:00Z", "duration_days" => 7
+    },
+    "ads.second_chance sends start_at and duration_days"
   )
   ads.rules.create(name: "Pause losers", conditions: [{ "metric" => "cpc", "op" => "gt", "value" => 3 }],
                    action: { "type" => "pause" })
@@ -1671,6 +1944,12 @@ ID_PATHS = [
   [OmniSocials::Resources::HashtagSets, :get, "GET", "/hashtag-sets/", ""],
   [OmniSocials::Resources::HashtagSets, :update, "PATCH", "/hashtag-sets/", ""],
   [OmniSocials::Resources::HashtagSets, :delete, "DELETE", "/hashtag-sets/", ""],
+  [OmniSocials::Resources::SavedTexts, :get, "GET", "/saved-texts/", ""],
+  [OmniSocials::Resources::SavedTexts, :update, "PATCH", "/saved-texts/", ""],
+  [OmniSocials::Resources::SavedTexts, :delete, "DELETE", "/saved-texts/", ""],
+  [OmniSocials::Resources::CalendarNotes, :get, "GET", "/calendar/notes/", ""],
+  [OmniSocials::Resources::CalendarNotes, :update, "PATCH", "/calendar/notes/", ""],
+  [OmniSocials::Resources::CalendarNotes, :delete, "DELETE", "/calendar/notes/", ""],
   [OmniSocials::Resources::Media, :get, "GET", "/media/", ""],
   [OmniSocials::Resources::Media, :update, "PATCH", "/media/", ""],
   [OmniSocials::Resources::Media, :delete, "DELETE", "/media/", ""],
@@ -1872,6 +2151,73 @@ POST_RESULTS = <<~'JSON'.strip
   {"data":{"post_id":"42","platforms":{"instagram":{"platform":"instagram","platform_post_id":"ig1","metrics":{"views":1000,"likes":40,"comments":5,"shares":3},"thread_parts":1,"collected_at":"2026-12-02T09:00:00Z"},"facebook":{"platform":"facebook","platform_post_id":"fb1","metrics":{"likes":12},"thread_parts":1,"collected_at":"2026-12-01T11:00:09Z"}},"post":{"id":"42","type":"reel","text":"Five layouts for a calm feed","picture":"https://cdn.example.com/cover.jpg","video":true,"video_url":null,"channels":["instagram","facebook"],"published_at":"2026-12-01T09:00:00.000Z","app_url":"https://app.omnisocials.com/posts/42","post_urls":{"instagram":"https://www.instagram.com/reel/abc/"}},"totals":{"views":1000,"likes":52,"comments":5,"shares":3,"engagements":60,"engagement_rate":4.8},"platform_totals":{"instagram":{"views":1000,"likes":40,"comments":5,"shares":3,"engagements":48,"engagement_rate":4.8},"facebook":{"views":0,"likes":12,"comments":0,"shares":0,"engagements":12,"engagement_rate":0}},"blocked_platforms":["facebook"],"checks":2,"last_checked_at":"2026-12-02T09:00:00.000Z","series":[{"checked_at":"2026-12-01T11:00:09.000Z","views":800,"likes":42,"comments":4,"shares":0,"engagements":46,"engagement_rate":4.25,"platforms":{"instagram":{"views":800,"likes":30,"comments":4,"shares":0,"engagements":34},"facebook":{"views":0,"likes":12,"comments":0,"shares":0,"engagements":12}}},{"checked_at":"2026-12-02T09:00:00.000Z","views":1000,"likes":52,"comments":5,"shares":3,"engagements":60,"engagement_rate":4.8,"platforms":{"instagram":{"views":1000,"likes":40,"comments":5,"shares":3,"engagements":48},"facebook":{"views":0,"likes":12,"comments":0,"shares":0,"engagements":12}}}]}}
 JSON
 
+SAVED_TEXT = '{"id":"12","kind":"dm","name":"Guide DM","text":"Here\'s the guide\\nTap the button below.",' \
+             '"button":{"title":"Get the guide","url":"https://example.com/guide"},' \
+             '"created_at":"2026-12-09T10:00:00.000Z","updated_at":"2026-12-09T10:00:00.000Z"}'
+
+def check_saved_texts_transport
+  puts "Saved texts (scripted loopback server):"
+  cleared = SAVED_TEXT.sub(/"button":\{[^}]*\}/, '"button":null')
+  responses = [
+    http_response(200, "{\"data\":[#{SAVED_TEXT}]}"),
+    http_response(201, "{\"data\":#{SAVED_TEXT}}"),
+    http_response(200, "{\"data\":#{cleared}}"),
+    http_response(204)
+  ]
+  with_scripted_server(responses) do |port, requests|
+    client = ads_client(port)
+    listed = client.saved_texts.list(kind: "dm")
+    ok(requests[0].start_with?("GET /saved-texts?kind=dm HTTP/1.1"), "saved_texts.list sends GET /saved-texts?kind=dm")
+    item = listed["data"][0]
+    ok(
+      item["id"] == "12" && item["kind"] == "dm" && item["text"] == "Here's the guide\nTap the button below." &&
+        item["button"] == { "title" => "Get the guide", "url" => "https://example.com/guide" },
+      "saved_texts.list returns the parsed saved texts"
+    )
+    created = client.saved_texts.create(kind: "dm", name: "Guide DM", text: "Here's the guide",
+                                        button: { "title" => "Get the guide", "url" => "https://example.com/guide" })
+    ok(requests[1].start_with?("POST /saved-texts HTTP/1.1"), "saved_texts.create sends POST /saved-texts")
+    ok(created["data"]["name"] == "Guide DM", "saved_texts.create returns the saved text")
+    updated = client.saved_texts.update("12", button: nil)
+    ok(requests[2].start_with?("PATCH /saved-texts/12 HTTP/1.1"), "saved_texts.update sends PATCH /saved-texts/12")
+    ok(requests[2].end_with?('{"button":null}'), "saved_texts.update(button: nil) sends {\"button\":null}")
+    ok(updated["data"].key?("button") && updated["data"]["button"].nil?, "saved_texts.update returns button nil")
+    ok(client.saved_texts.delete("12").nil?, "saved_texts.delete returns nil (204)")
+    ok(requests[3].start_with?("DELETE /saved-texts/12 HTTP/1.1"), "saved_texts.delete sends DELETE /saved-texts/12")
+  end
+end
+
+def check_calendar_notes_transport
+  puts "Calendar notes (scripted loopback server):"
+  note = '{"data":{"id":"88","kind":"manual_post","title":"Poll: which colour next?","state":"due",' \
+         '"time":"18:00","channels":["instagram","whatsapp"]},"start_date":"2026-12-01",' \
+         '"end_date":"2026-12-31","timezone":"Europe/Amsterdam"}'
+  with_scripted_server([http_response(200, note)]) do |port, requests|
+    result = ads_client(port).calendar_notes.list(state: "due", timezone: "Europe/Amsterdam")
+    ok(
+      requests[0].start_with?("GET /calendar/notes?state=due&timezone=Europe%2FAmsterdam HTTP/1.1"),
+      "calendar_notes.list sends GET /calendar/notes?state=due&timezone=Europe%2FAmsterdam"
+    )
+    ok(result["timezone"] == "Europe/Amsterdam", "calendar_notes.list returns the body with its timezone")
+  end
+  with_scripted_server([http_response(200, note)]) do |port, requests|
+    ads_client(port).calendar_notes.update("88", time: nil, posted: true)
+    ok(
+      requests[0].start_with?("PATCH /calendar/notes/88 HTTP/1.1") &&
+        JSON.parse(requests[0].split("\r\n\r\n", 2).last) == { "posted" => true, "time" => nil },
+      "calendar_notes.update sends PATCH with posted: true and time: null on the wire"
+    )
+  end
+  with_scripted_server([http_response(200, '{"data":{"id":"n 1/x","deleted":true}}')]) do |port, requests|
+    result = ads_client(port).calendar_notes.delete("n 1/x")
+    ok(
+      requests[0].start_with?("DELETE /calendar/notes/n%201%2Fx HTTP/1.1"),
+      "calendar_notes.delete sends DELETE /calendar/notes/n%201%2Fx"
+    )
+    ok(result == { "data" => { "id" => "n 1/x", "deleted" => true } }, "calendar_notes.delete returns the body")
+  end
+end
+
 def check_post_results_transport
   puts "One post's numbers (scripted loopback server):"
   with_scripted_server([http_response(200, POST_RESULTS)]) do |port, requests|
@@ -1895,6 +2241,8 @@ check_live_transport
 check_x_statistics_transport
 check_automation_results_transport
 check_post_results_transport
+check_saved_texts_transport
+check_calendar_notes_transport
 check_path_segments
 
 puts "\nAll #{$checks} checks passed."

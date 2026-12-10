@@ -89,8 +89,8 @@ module OmniSocials
       # (else 1000). X has no buttons in
       # DMs: a button on an X automation is a 400 dm_button_not_supported
       # (put the link in the DM text; "button" => nil is fine on X). A
-      # post's comment_dm_automation takes no button: set it here or with
-      # update (a later post update keeps a stored one).
+      # post's comment_dm_automation takes the same button (a post update
+      # without it keeps the stored one, nil removes it).
       # Instagram shows the button on every answer (the private reply to a
       # comment, a DM answer, the link after Follow first or the follow-up's
       # tap step). Facebook shows it on a DM answer in Messenger; a Facebook

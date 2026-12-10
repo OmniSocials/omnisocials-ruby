@@ -60,7 +60,7 @@ module OmniSocials
     ].freeze
 
     attr_reader :api_key, :base_url, :timeout, :max_retries,
-                :posts, :media, :folders, :hashtag_sets, :approval_workflows,
+                :posts, :media, :folders, :hashtag_sets, :saved_texts, :calendar_notes, :approval_workflows,
                 :accounts, :analytics, :credits, :audio, :locations, :pinterest,
                 :automations, :ads, :inbox, :webhooks, :tags,
                 :limits, :feature_requests
@@ -92,6 +92,8 @@ module OmniSocials
       @media = Resources::Media.new(self)
       @folders = Resources::Folders.new(self)
       @hashtag_sets = Resources::HashtagSets.new(self)
+      @saved_texts = Resources::SavedTexts.new(self)
+      @calendar_notes = Resources::CalendarNotes.new(self)
       @tags = Resources::Tags.new(self)
       @approval_workflows = Resources::ApprovalWorkflows.new(self)
       @accounts = Resources::Accounts.new(self)
