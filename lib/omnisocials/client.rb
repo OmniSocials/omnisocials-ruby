@@ -34,6 +34,9 @@ module OmniSocials
     # Statuses that are retried automatically (alongside connection errors).
     RETRY_STATUSES = [429, 500, 502, 503, 504].freeze
 
+    # How long a call waits, in total, for the answer of its first attempt.
+    MAX_IN_PROGRESS_WAIT = 120.0
+
     METHOD_CLASSES = {
       "GET" => Net::HTTP::Get,
       "POST" => Net::HTTP::Post,
@@ -125,33 +128,46 @@ module OmniSocials
     # retry_on: :rate_limit retries only a 429. A call that can start ad
     # spend uses it: after a 5xx, a timeout or a lost connection the first
     # attempt may have gone through, so it is never sent again.
+    #
+    # retry_on: :idempotent sends one Idempotency-Key on every attempt, so a
+    # retry gets the answer of the first attempt and nothing is made twice.
+    # The calls that create or publish a post use it. A 500 is not retried:
+    # the post may be saved, and the API keeps no key for an error answer.
     def request(method, path, query: nil, json: nil, multipart: nil, retry_on: nil)
       uri = build_uri(path, query)
-      last_error = nil
+      key = SecureRandom.uuid if retry_on == :idempotent
+      attempt = 0
+      waited = 0.0
 
-      (max_retries + 1).times do |attempt|
+      loop do
         begin
-          response = perform(method, uri, json: json, multipart: multipart)
+          response = perform(method, uri, json: json, multipart: multipart, idempotency_key: key)
         rescue *CONNECTION_ERRORS => e
-          last_error = e
           # Not sent again when the call may have started ad spend.
-          break if retry_on == :rate_limit || attempt >= max_retries
+          if retry_on == :rate_limit || attempt >= max_retries
+            raise APIConnectionError,
+                  "Connection error while requesting #{method} #{uri}: #{e.class}: #{e.message}"
+          end
 
           sleep(Internal.backoff_delay(attempt, nil))
+          attempt += 1
           next
         end
 
         should_retry, retry_after = retry_info(response, retry_on)
         if should_retry && attempt < max_retries
           sleep(Internal.backoff_delay(attempt, retry_after))
+          attempt += 1
+          next
+        end
+
+        if key && (wait = in_progress_wait(response, waited))
+          sleep(wait)
+          waited += wait
           next
         end
         return handle_response(response)
       end
-
-      raise APIConnectionError,
-            "Connection error while requesting #{method} #{uri}: " \
-            "#{last_error.class}: #{last_error.message}"
     end
 
     private
@@ -165,7 +181,7 @@ module OmniSocials
       uri
     end
 
-    def perform(method, uri, json:, multipart:)
+    def perform(method, uri, json:, multipart:, idempotency_key: nil)
       request_class = METHOD_CLASSES.fetch(method) do
         raise ArgumentError, "Unsupported HTTP method: #{method}"
       end
@@ -173,6 +189,7 @@ module OmniSocials
       req["Authorization"] = "Bearer #{api_key}"
       req["User-Agent"] = USER_AGENT
       req["Accept"] = "application/json"
+      req["Idempotency-Key"] = idempotency_key if idempotency_key
 
       if json
         req["Content-Type"] = "application/json"
@@ -196,11 +213,26 @@ module OmniSocials
     def retry_info(response, retry_on)
       status = response.code.to_i
       server_error = RETRY_STATUSES.include?(status) || status >= 500
-      if status == 429 || (server_error && retry_on != :rate_limit)
+      server_error = false if retry_on == :rate_limit || (retry_on == :idempotent && status == 500)
+      if status == 429 || server_error
         [true, parse_retry_after(response, Internal.parse_body(response.body))]
       else
         [false, nil]
       end
+    end
+
+    # Seconds to wait before asking for the answer of a first attempt that
+    # still runs (409 "idempotency_in_progress"), or nil for any other answer
+    # and once the wait is used up. Not a retry, so it does not count as one.
+    def in_progress_wait(response, waited)
+      return nil unless response.code.to_i == 409 && waited < MAX_IN_PROGRESS_WAIT
+
+      body = Internal.parse_body(response.body)
+      error = body["error"] if body.is_a?(Hash)
+      return nil unless error.is_a?(Hash) && error["code"] == "idempotency_in_progress"
+
+      wait = (parse_retry_after(response, body) || 5.0).clamp(1.0, 30.0)
+      [wait, MAX_IN_PROGRESS_WAIT - waited].min
     end
 
     def handle_response(response)

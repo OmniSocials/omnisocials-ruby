@@ -233,7 +233,7 @@ module OmniSocials
           media_fit: media_fit, comment_dm_automation: comment_dm_automation,
           tags: tags
         )
-        @client.request("POST", "/posts/create", json: body)
+        @client.request("POST", "/posts/create", json: body, retry_on: :idempotent)
       end
 
       # POST /posts/create-and-publish - create and publish immediately.
@@ -273,7 +273,7 @@ module OmniSocials
           media_fit: media_fit, comment_dm_automation: comment_dm_automation,
           tags: tags
         )
-        @client.request("POST", "/posts/create-and-publish", json: body)
+        @client.request("POST", "/posts/create-and-publish", json: body, retry_on: :idempotent)
       end
 
       # PATCH /posts/{id} - update a draft or scheduled post.
@@ -415,7 +415,9 @@ module OmniSocials
       # "rejected") answers 409 "review_required": it publishes only after a
       # new review (create it again with approval_workflow_id).
       def publish(post_id)
-        @client.request("POST", "/posts/#{Internal.path_segment(post_id)}/publish")
+        @client.request(
+          "POST", "/posts/#{Internal.path_segment(post_id)}/publish", retry_on: :idempotent
+        )
       end
 
       # POST /posts/{id}/retry - retry the failed platforms of a "failed" or

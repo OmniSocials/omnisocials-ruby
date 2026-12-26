@@ -1624,7 +1624,8 @@ end
 def http_response(status, body = "", headers = {})
   reason = {
     200 => "OK", 201 => "Created", 202 => "Accepted", 204 => "No Content", 404 => "Not Found", 409 => "Conflict",
-    429 => "Too Many Requests", 500 => "Internal Server Error", 502 => "Bad Gateway"
+    429 => "Too Many Requests", 500 => "Internal Server Error", 502 => "Bad Gateway",
+    503 => "Service Unavailable"
   }.fetch(status)
   all = { "Connection" => "close" }
   unless status == 204
@@ -2233,6 +2234,76 @@ def check_post_results_transport
   end
 end
 
+# posts.create, create_and_publish and publish send one Idempotency-Key on
+# every attempt, so a retry after a timeout gets the answer of the first
+# attempt and a slow post is never sent out twice.
+def check_no_double_post
+  puts "A slow post is never sent out twice (scripted loopback server):"
+  failed = lambda do |status, code, headers = {}|
+    http_response(status, JSON.generate({ "error" => { "code" => code, "message" => code } }), headers)
+  end
+  running = failed.call(409, "idempotency_in_progress", { "Retry-After" => "5" })
+  done = http_response(201, '{"data":{"id":"9001","status":"scheduled"}}')
+  uuid4 = /\A[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\z/
+
+  # Runs one post call against the answers. Returns its answer or error, the
+  # Idempotency-Key of every request, and the waits (written down, not slept).
+  play = lambda do |answers, max_retries: 2, &call|
+    waits = []
+    result = nil
+    keys = nil
+    with_scripted_server(answers) do |port, requests|
+      client = OmniSocials::Client.new(
+        api_key: "omsk_test_x", base_url: "http://127.0.0.1:#{port}", timeout: 5, max_retries: max_retries
+      )
+      client.define_singleton_method(:sleep) { |seconds| waits << seconds }
+      result = begin
+        call.call(client.posts)
+      rescue OmniSocials::Error => e
+        e
+      end
+      keys = requests.map { |raw| raw[/^Idempotency-Key: (\S+)\r$/i, 1] }
+    end
+    [result, keys, waits]
+  end
+
+  calls = {
+    "create" => ->(posts) { posts.create(content: "Hello", channels: ["instagram"]) },
+    "create_and_publish" => ->(posts) { posts.create_and_publish(content: "Hello", channels: ["instagram"]) },
+    "publish" => ->(posts) { posts.publish("9001") }
+  }
+  calls.each do |name, call|
+    result, keys, = play.call([:drop, failed.call(503, "storage_unavailable"), done], &call)
+    ok(result == { "data" => { "id" => "9001", "status" => "scheduled" } },
+       "posts.#{name} succeeds after a lost answer and a 503")
+    ok(keys.first.to_s.match?(uuid4), "posts.#{name} sends an Idempotency-Key")
+    ok(keys.length == 3 && keys.uniq.length == 1, "posts.#{name} sends the same key on every attempt")
+    _, next_keys, = play.call([done], &call)
+    ok(next_keys.first != keys.first, "the next posts.#{name} gets its own key")
+
+    # The first attempt still runs: asking for its answer is no retry.
+    result, keys, waits = play.call([:drop, running, running, running, done], max_retries: 1, &call)
+    ok(result.is_a?(Hash) && keys.uniq.length == 1, "posts.#{name} gets the answer of the first attempt")
+    ok(waits.drop(1) == [5.0, 5.0, 5.0], "posts.#{name} waits as long as Retry-After says")
+
+    result, _, waits = play.call([:drop] + [running] * 30, &call)
+    ok(
+      result.is_a?(OmniSocials::APIError) && result.code == "idempotency_in_progress" && waits.drop(1).sum == 120,
+      "posts.#{name} raises the 409 after two minutes"
+    )
+
+    # The post can be saved when a 500 comes back, and the API keeps no key for it.
+    result, keys, = play.call([failed.call(500, "internal_error"), done], &call)
+    ok(result.is_a?(OmniSocials::ServerError) && keys.length == 1, "posts.#{name} is not sent again after a 500")
+    result, keys, = play.call([failed.call(409, "media_processing", { "Retry-After" => "5" }), done], &call)
+    ok(result.is_a?(OmniSocials::APIError) && keys.length == 1, "another 409 on posts.#{name} is not sent again")
+  end
+
+  # Every other call stays as it was: no key, and a 500 is retried.
+  _, keys, = play.call([failed.call(500, "internal_error"), done]) { |posts| posts.update("9001", content: "Hello again") }
+  ok(keys == [nil, nil], "posts.update sends no key and is retried after a 500")
+end
+
 check_client_surface
 check_construction_guards
 check_body_building
@@ -2243,6 +2314,7 @@ check_automation_results_transport
 check_post_results_transport
 check_saved_texts_transport
 check_calendar_notes_transport
+check_no_double_post
 check_path_segments
 
 puts "\nAll #{$checks} checks passed."

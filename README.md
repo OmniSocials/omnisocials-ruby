@@ -1135,7 +1135,11 @@ The API allows **100 requests per minute** per API key. Every response includes 
 
 ## Retries and timeouts
 
-The SDK automatically retries on 429, 5xx, and connection errors with exponential backoff (0.5s, 1s, 2s, with jitter), honoring the `Retry-After` header when present. Other 4xx errors are never retried. The ads calls that start or raise spend retry a 429 only (see [Ads](#ads)). Defaults: 2 retries, 30 second timeout. Both are configurable:
+The SDK automatically retries on 429, 5xx, and connection errors with exponential backoff (0.5s, 1s, 2s, with jitter), honoring the `Retry-After` header when present. Other 4xx errors are never retried. The ads calls that start or raise spend retry a 429 only (see [Ads](#ads)).
+
+**No double posts.** `posts.create`, `posts.create_and_publish` and `posts.publish` send one `Idempotency-Key` per call, the same on every attempt. When the first attempt was only slow, the retry gets its answer (the call waits up to 2 minutes for it) and no second post is made. A `500` on these calls is not retried, because the post can already be saved. When such a call still raises a timeout or a 5xx, look in `posts.list` before you call it again: a new call has a new key.
+
+Defaults: 2 retries, 30 second timeout. Both are configurable:
 
 ```ruby
 client = OmniSocials::Client.new(
@@ -1150,7 +1154,7 @@ client = OmniSocials::Client.new(
 
 - Full API reference and guides: [https://docs.omnisocials.com](https://docs.omnisocials.com)
 - MCP server for AI agents: `npx -y @omnisocials/mcp-server`
-- Agent skills CLI: `npx skills add OmniSocials/omnisocials-agent-skills`
+- Agent skills CLI: `npx skills add OmniSocials/omnisocials-agent-skills --skill omnisocials`
 
 ## License
 
