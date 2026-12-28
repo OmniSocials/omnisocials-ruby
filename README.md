@@ -711,6 +711,21 @@ client.posts.create(
 
 The Threads response is `{ "locations" => [...] }` (each with nullable `name`, `address`, `city`, `country`, `latitude`, `longitude`) or `{ "error" => { "code", "message" } }` with `code` one of `not_available`, `threads_not_connected`, `threads_reauth_required` (reconnect Threads), or `platform_error`. Threads location tagging is currently rolling out; until Meta approves the permissions it is disabled on production and calls return a clear error.
 
+## Check an Instagram username
+
+Check a username before you tag it in `user_tags`: is it a public business or creator account, and is it the right person?
+
+```ruby
+data = client.instagram.lookup("natgeo")["data"]
+if data["found"]
+  puts data["account"]["id"], data["account"]["name"]
+else
+  puts data["reason"] # ask a person to check it
+end
+```
+
+"Not found" does not prove that the username is free: Instagram gives the same answer for a personal, private or age-restricted account. A lookup that could not run raises an API error (`facebook_not_connected`, `facebook_page_not_linked`, `lookup_limit_reached` and others), never "not found". The workspace needs its Instagram account and a Facebook login with the Page linked to it. 100 lookups an hour per workspace.
+
 ## Pinterest product tags
 
 Tag products on a Pin so people can shop the items in the image. `client.pinterest.list_products` returns the product Pins of the connected Pinterest account; pass their `pin_id` values (max 24) as `"product_tags"` in the `pinterest` options of the post. Only product Pins of your own account can be tagged; products of other merchants cannot. The tags are added right after the Pin is published. A product that Pinterest refuses never fails the post: the outcome is on the post as `pinterest["product_tags_result"]` (`requested`, `tagged`, `skipped`, `error`).

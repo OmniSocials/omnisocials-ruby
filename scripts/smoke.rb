@@ -180,6 +180,9 @@ EXPECTED_SURFACE = {
     search: [[:opt, :q]] + kw(%i[platform latitude longitude]),
     validate: [[:req, :id]]
   },
+  instagram: {
+    lookup: [[:req, :username]]
+  },
   pinterest: {
     list_products: kw(%i[source product_group_id bookmark page_size]),
     validate_product: [[:req, :id]]
@@ -709,6 +712,12 @@ def check_body_building
   analytics.posts("4,5")
   ok(fake.last.query == { "ids" => "4,5" }, "analytics.posts passes a CSV string through")
 
+  OmniSocials::Resources::Instagram.new(fake).lookup("@NatGeo")
+  ok(
+    fake.last.method == "GET" && fake.last.path == "/instagram/lookup" &&
+      fake.last.query["username"] == "@NatGeo",
+    "instagram.lookup GETs /instagram/lookup with the username"
+  )
   pinterest = OmniSocials::Resources::Pinterest.new(fake)
   pinterest.list_products(source: "catalog", product_group_id: "443727193917", page_size: 50)
   ok(

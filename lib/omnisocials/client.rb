@@ -64,7 +64,7 @@ module OmniSocials
 
     attr_reader :api_key, :base_url, :timeout, :max_retries,
                 :posts, :media, :folders, :hashtag_sets, :saved_texts, :calendar_notes, :approval_workflows,
-                :accounts, :analytics, :credits, :audio, :locations, :pinterest,
+                :accounts, :analytics, :credits, :audio, :locations, :instagram, :pinterest,
                 :automations, :ads, :inbox, :webhooks, :tags,
                 :limits, :feature_requests
 
@@ -104,6 +104,7 @@ module OmniSocials
       @credits = Resources::Credits.new(self)
       @audio = Resources::Audio.new(self)
       @locations = Resources::Locations.new(self)
+      @instagram = Resources::Instagram.new(self)
       @pinterest = Resources::Pinterest.new(self)
       @automations = Resources::Automations.new(self)
       @ads = Resources::Ads.new(self)
