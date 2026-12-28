@@ -171,7 +171,7 @@ EXPECTED_SURFACE = {
     post: [[:req, :post_id]],
     refresh_post: [[:req, :post_id]],
     posts: [[:req, :ids]],
-    overview: kw(%i[period start_date end_date tag timezone include_outside_posts]),
+    overview: kw(%i[period start_date end_date tag timezone include_outside_posts exclude_channels]),
     accounts: kw(%i[platform date]),
     best_times: [[:keyreq, :platform], [:key, :timezone]],
     tags: kw(%i[start_date end_date platform min_posts])
@@ -986,6 +986,16 @@ def check_tags_bodies(fake)
     OmniSocials::Internal.serialize_query(fake.last.query) ==
       { "period" => "7d", "timezone" => "Europe/Amsterdam", "include_outside_posts" => "false" },
     "analytics.overview sends timezone and include_outside_posts (false kept)"
+  )
+  analytics.overview(exclude_channels: %w[x linkedin_page])
+  ok(
+    OmniSocials::Internal.serialize_query(fake.last.query) == { "exclude_channels" => "x,linkedin_page" },
+    "analytics.overview joins exclude_channels with commas"
+  )
+  analytics.overview(exclude_channels: [])
+  ok(
+    OmniSocials::Internal.serialize_query(fake.last.query).to_h.empty?,
+    "analytics.overview sends no empty exclude_channels"
   )
 
   posts = OmniSocials::Resources::Posts.new(fake)

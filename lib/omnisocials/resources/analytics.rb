@@ -68,13 +68,22 @@ module OmniSocials
       # them: any of them) keeps the post numbers of the posts with that tag
       # and leaves outside posts out; account numbers stay those of the
       # whole account. An unknown tag is a 404 tag_not_found.
-      def overview(period: nil, start_date: nil, end_date: nil, tag: nil, timezone: nil, include_outside_posts: nil)
+      #
+      # exclude_channels (a name or an Array, such as ["x"]) leaves channels
+      # out of every number, followers included. An unknown name is a 400
+      # invalid_channel, leaving out every connected channel a 400
+      # no_channels_left. "channels" and "excluded_channels" in "data" say
+      # which channels count.
+      def overview(period: nil, start_date: nil, end_date: nil, tag: nil, timezone: nil, include_outside_posts: nil,
+                   exclude_channels: nil)
+        excluded = Array(exclude_channels).join(",")
         @client.request(
           "GET", "/analytics/overview",
           query: {
             "period" => period, "start_date" => start_date, "end_date" => end_date,
             "tag" => Tags.tag_query(tag), "timezone" => timezone,
-            "include_outside_posts" => include_outside_posts
+            "include_outside_posts" => include_outside_posts,
+            "exclude_channels" => excluded.empty? ? nil : excluded
           }
         )
       end
